@@ -28,7 +28,7 @@
 - 以 FLV 來源索引選擇播放來源。
 - 劇集掃描與下載/合併/檢查採流水線並行處理。
 - 支援 `N_m3u8DL-RE` 下載 TS 片段，再用 `FFmpeg` 合併 MP4。
-- 下載後自動檢查解析度（優先 `ffprobe`，後備 `ffmpeg -i`）。
+- 下載後自動檢查解析度（若有 `ffprobe` 則優先使用，否則使用 `ffmpeg -i`）。
 - 產生 `重新下載.txt` 報告（失敗或低解析度集數）。
 
 ### 集數控制
@@ -79,9 +79,9 @@
 
 - `exe/N_m3u8DL-RE.exe`
 - `exe/ffmpeg.exe`
-- `exe/ffprobe.exe`
+- `exe/ffprobe.exe`（選用；缺少時自動使用 `ffmpeg.exe` 後備檢查）
 
-若缺少任一工具，下載/合併/解析度檢查會失敗或降級。
+`N_m3u8DL-RE.exe` 與 `ffmpeg.exe` 為必需；缺少 `ffprobe.exe` 時解析度檢查會降級。
 
 ## 快速開始
 
@@ -146,7 +146,7 @@ uv run m3u8.py \
 | `--flv-idx` | `1` | FLV 來源索引 |
 | `--start-ep` | `.` | 集數選擇語法 |
 | `--max-downloads` | `3` | 並發工作線程數 |
-| `--wait` | `2.0` | M3U8 嗅探等待秒數（目前程式主流程未直接使用此參數） |
+| `--wait` | `2.0` | M3U8 嗅探等待秒數 |
 | `--no-ui` | `False` | 不顯示 GUI |
 | `--tmp-root` | `F:/tmp` | 暫存根目錄 |
 | `--ram-tmp` | `True` | 優先使用記憶體暫存（若 `tmp-root` 未指定） |
@@ -252,6 +252,8 @@ uv run m3u8.py --no-ui --url "https://example.com" --start-ep "1-5,8,10-12"
    - 環境變數 `M3U8_RAM_TMP`
    - Linux `/dev/shm`
 3. 回退到 `out_dir/nm3_tmp`
+
+每次執行會在上述根目錄建立獨立的 `session_<時間>_<PID>` 子目錄。結束時只清除本次 session，不會刪除同一暫存根目錄中的其他檔案或其他執行個體。
 
 ### 報告檔
 

@@ -20,6 +20,7 @@ import queue
 import json
 import base64
 import binascii
+import shutil
 from urllib.parse import urljoin, urlparse
 
 from playwright.sync_api import sync_playwright, Request
@@ -65,11 +66,9 @@ def parse_episode_selection(selection_str: str, max_episodes: int) -> set:
     # 檢查是否是單個數字（只下載該集）
     if selection_str.isdigit():
         ep = int(selection_str)
-        # 允許超出範圍的集數（可能是後續集數）
-        if ep > 0:
+        if 1 <= ep <= max_episodes:
             return {ep}
-        else:
-            return set(range(1, max_episodes + 1))
+        raise ValueError(f'集數 {ep} 超出最大集數 {max_episodes}')
     
     selected = set()
     parts = selection_str.split(',')
@@ -80,26 +79,27 @@ def parse_episode_selection(selection_str: str, max_episodes: int) -> set:
             continue
         
         if '-' in part:
-            try:
-                range_parts = part.split('-')
-                if len(range_parts) == 2:
-                    start = int(range_parts[0].strip())
-                    end = int(range_parts[1].strip())
-                    start = max(1, start)
-                    end = min(max_episodes, end)
-                    if start <= end:
-                        selected.update(range(start, end + 1))
-            except ValueError:
-                pass
+            range_parts = part.split('-')
+            if len(range_parts) != 2 or not all(p.strip().isdigit() for p in range_parts):
+                raise ValueError(f'無效的集數範圍: {part}')
+            start = int(range_parts[0].strip())
+            end = int(range_parts[1].strip())
+            if start < 1 or end < 1 or start > end:
+                raise ValueError(f'無效的集數範圍: {part}')
+            if end > max_episodes:
+                raise ValueError(f'集數 {end} 超出最大集數 {max_episodes}')
+            selected.update(range(start, end + 1))
         else:
-            try:
-                ep = int(part)
-                if ep > 0:
-                    selected.add(ep)
-            except ValueError:
-                pass
+            if not part.isdigit():
+                raise ValueError(f'無效的集數: {part}')
+            ep = int(part)
+            if not 1 <= ep <= max_episodes:
+                raise ValueError(f'集數 {ep} 超出最大集數 {max_episodes}')
+            selected.add(ep)
     
-    return selected if selected else set(range(1, max_episodes + 1))
+    if not selected:
+        raise ValueError('沒有有效的集數選擇')
+    return selected
 
 
 def format_episode_ranges(episode_nums: list) -> str:
@@ -107,7 +107,7 @@ def format_episode_ranges(episode_nums: list) -> str:
     if not episode_nums:
         return ""
     
-    sorted_eps = sorted(episode_nums)
+    sorted_eps = sorted(set(episode_nums))
     ranges = []
     start = sorted_eps[0]
     end = sorted_eps[0]
@@ -132,15 +132,23 @@ def format_episode_ranges(episode_nums: list) -> str:
     return ','.join(ranges)
 
 
+def build_episode_identity(show_name: str, season: int, episode: int, suffix: str = '') -> tuple[str, str]:
+    """建立唯一輸出檔名與報告顯示名稱。"""
+    if season == 0:
+        return f'{show_name}.S000.E{episode:03d}', f'E{episode:03d}'
+    return (
+        f'{show_name}.S{season:03d}.E{episode:03d}{suffix}',
+        f'E{episode:03d}{suffix}',
+    )
+
+
 def normalize_m3u8_url(url: str) -> str:
     """正規化 m3u8 URL，用於去重比較"""
     if not url:
         return ''
-    normalized = url.strip()
-    normalized = normalized.replace('/play/hls/', '/play/')
-    if '?' in normalized:
-        normalized = normalized.split('?', 1)[0]
-    return normalized
+    # 保留 query string。HLS CDN 常用 token、expiry 或簽名 query 區分不同集數，
+    # 移除 query 會把合法且不同的播放網址誤判成同一集。
+    return url.strip()
 
 
 def pick_best_m3u8_url(urls: List[str], exclude_keys: set = None) -> str:
@@ -352,6 +360,24 @@ def resolve_tmp_root(out_dir: str, args) -> tuple[str, str]:
 
     # 3) 預設寫入輸出目錄
     return os.path.join(out_dir, 'nm3_tmp'), 'disk-default'
+
+
+def create_tmp_session(tmp_root: str) -> str:
+    """建立本次執行專用暫存目錄，避免不同執行個體共用工作資料。"""
+    session_id = f'{datetime.now(timezone.utc).strftime("%Y%m%d%H%M%S%f")}_{os.getpid()}'
+    session_root = os.path.join(tmp_root, f'session_{session_id}')
+    os.makedirs(session_root, exist_ok=False)
+    return session_root
+
+
+def cleanup_tmp_session(session_root: str) -> bool:
+    """只清除本次執行建立的 session 目錄。"""
+    if not session_root or not os.path.isdir(session_root):
+        return False
+    if not os.path.basename(os.path.normpath(session_root)).startswith('session_'):
+        raise ValueError(f'拒絕清除非 session 暫存目錄: {session_root}')
+    shutil.rmtree(session_root)
+    return True
 
 
 def show_start_ui(defaults=None) -> tuple:
@@ -1039,6 +1065,7 @@ def main(prefill_settings=None, force_ui=False):
     out_dir = args.out_dir or os.path.abspath('.')
     os.makedirs(out_dir, exist_ok=True)
     tmp_root, tmp_mode = resolve_tmp_root(out_dir, args)
+    tmp_session_root = create_tmp_session(tmp_root)
 
     run_settings = {
         'url': args.url,
@@ -1055,7 +1082,10 @@ def main(prefill_settings=None, force_ui=False):
     safe_print(f'FLV 來源: {args.flv_idx}')
     safe_print(f'開始集: {args.start_ep}')
     safe_print(f'同時下載數: {args.max_downloads}')
-    safe_print(f'暫存路徑: {tmp_root} ({tmp_mode})')
+    safe_print(f'暫存路徑: {tmp_session_root} ({tmp_mode})')
+    ffprobe_path = os.path.join(os.path.dirname(os.path.abspath(__file__)), 'exe', 'ffprobe.exe')
+    if not os.path.exists(ffprobe_path):
+        safe_print('提示: 未找到 ffprobe.exe，解析度檢查將使用 ffmpeg 後備模式。')
     safe_print('=' * 60)
 
     try:
@@ -1262,16 +1292,24 @@ def main(prefill_settings=None, force_ui=False):
         results_lock = threading.Lock()
         
         # 為每個集數跟蹤詳細狀態
-        episodes_status = {}  # {episode_num: {'status': '...', 'resolution': '', 'error': ''}}
+        episodes_status = {}  # {save_name: {'episode_num': ..., 'status': ..., ...}}
         max_episode_num = len(episode_info)  # 獲取最大集數
         
-        def update_status(ep_num: int, status_text: str):
+        def update_status(status_key: str, ep_num: int, status_text: str, display_name: str = None):
             """更新並打印集數狀態"""
             with results_lock:
-                if ep_num not in episodes_status:
-                    episodes_status[ep_num] = {'status': '', 'resolution': '', 'error': ''}
+                if status_key not in episodes_status:
+                    episodes_status[status_key] = {
+                        'episode_num': ep_num,
+                        'display_name': display_name or f'E{ep_num:03d}',
+                        'status': '',
+                        'resolution': '',
+                        'error': '',
+                    }
+                elif display_name:
+                    episodes_status[status_key]['display_name'] = display_name
                 
-                episodes_status[ep_num]['status'] = status_text
+                episodes_status[status_key]['status'] = status_text
                 safe_print(f'[E{ep_num:03d}/{max_episode_num}] {status_text}', flush=True)
         
         # 消費者線程：處理下載→合併→檢查
@@ -1285,30 +1323,30 @@ def main(prefill_settings=None, force_ui=False):
                 if task is None:  # 哨兵值，表示結束
                     break
                 
-                episode_num, m3u8_url, save_name = task
+                status_key, episode_num, m3u8_url, save_name, display_name = task
                 
                 try:
                     # 下載
-                    update_status(episode_num, '掃描完成...下載中')
-                    tmp_dir = run_downloader(m3u8_url, out_dir, save_name, tmp_root)
+                    update_status(status_key, episode_num, '掃描完成...下載中')
+                    tmp_dir = run_downloader(m3u8_url, out_dir, save_name, tmp_session_root)
                     
                     if not tmp_dir:
-                        update_status(episode_num, '掃描完成...✗ 下載失敗')
+                        update_status(status_key, episode_num, '掃描完成...✗ 下載失敗')
                         with results_lock:
-                            episodes_status[episode_num]['error'] = '下載失敗'
+                            episodes_status[status_key]['error'] = '下載失敗'
                         continue
                     
-                    update_status(episode_num, '掃描完成...下載完成...合併中')
+                    update_status(status_key, episode_num, '掃描完成...下載完成...合併中')
                     
                     # 合併
                     out_mp4 = os.path.join(out_dir, f'{save_name}.mp4')
                     if not merge_ts_to_mp4(tmp_dir, out_mp4, sync_fix=getattr(args, 'sync_fix', True)):
-                        update_status(episode_num, '掃描完成...下載完成...✗ 合併失敗')
+                        update_status(status_key, episode_num, '掃描完成...下載完成...✗ 合併失敗')
                         with results_lock:
-                            episodes_status[episode_num]['error'] = '合併失敗'
+                            episodes_status[status_key]['error'] = '合併失敗'
                         continue
                     
-                    update_status(episode_num, '掃描完成...下載完成...合併完成...檢查中')
+                    update_status(status_key, episode_num, '掃描完成...下載完成...合併完成...檢查中')
                     
                     # 檢查分辨率
                     res_info = check_video_resolution(out_mp4)
@@ -1316,18 +1354,19 @@ def main(prefill_settings=None, force_ui=False):
                     width = res_info.get('width', 0)
                     height = res_info.get('height', 0)
                     
-                    update_status(episode_num, f'掃描完成...下載完成...合併完成...✓ {resolution}')
+                    update_status(status_key, episode_num, f'掃描完成...下載完成...合併完成...✓ {resolution}')
                     with results_lock:
-                        episodes_status[episode_num]['resolution'] = resolution
-                        episodes_status[episode_num]['width'] = width
-                        episodes_status[episode_num]['height'] = height
-                        episodes_status[episode_num]['save_name'] = save_name
+                        episodes_status[status_key]['resolution'] = resolution
+                        episodes_status[status_key]['width'] = width
+                        episodes_status[status_key]['height'] = height
+                        episodes_status[status_key]['save_name'] = save_name
+                        episodes_status[status_key]['display_name'] = display_name
                         
                 except Exception as e:
                     error_msg = str(e)[:30]
-                    update_status(episode_num, f'掃描完成...下載完成...✗ {error_msg}')
+                    update_status(status_key, episode_num, f'掃描完成...下載完成...✗ {error_msg}')
                     with results_lock:
-                        episodes_status[episode_num]['error'] = error_msg
+                        episodes_status[status_key]['error'] = error_msg
                 finally:
                     task_queue.task_done()
         
@@ -1392,7 +1431,10 @@ def main(prefill_settings=None, force_ui=False):
             workers.append(t)
         
         # 生產者（主線程）：邊掃描邊提交任務
-        total_episodes = len(selected_episodes)
+        total_episodes = sum(
+            1 for _, _, _, episode, _ in episode_info
+            if episode in selected_episodes
+        )
         scanned_count = 0
         
         safe_print(f'\n========== 流水線處理 (掃描 {total_episodes} 集) ==========\n')
@@ -1405,14 +1447,17 @@ def main(prefill_settings=None, force_ui=False):
                 continue
             
             # 生成集數顯示名稱和保存名稱
-            if season == 0:
-                save_name = f'{show_name}.S000.E{episode:03d}'
-            else:
-                save_name = f'{show_name}.S{season:03d}.E{episode:03d}{suffix}'
+            save_name, display_name = build_episode_identity(
+                show_name,
+                season,
+                episode,
+                suffix,
+            )
+            status_key = save_name
             
             scanned_count += 1
             safe_print(f'⏳ 掃描進度: [{scanned_count}/{total_episodes}] E{episode:03d}...', end='', flush=True)
-            update_status(episode, '掃描中...')
+            update_status(status_key, episode, '掃描中...', display_name)
             
             try:
                 if direct_source_mode:
@@ -1426,19 +1471,19 @@ def main(prefill_settings=None, force_ui=False):
                         container = page.query_selector('.jujiepisodios')
                     
                     if not container:
-                        update_status(episode, '✗ 容器消失')
+                        update_status(status_key, episode, '✗ 容器消失', display_name)
                         break
                     
                     current_episodes = container.query_selector_all('a')
                     if el_idx >= len(current_episodes):
-                        update_status(episode, '✗ 索引越界')
+                        update_status(status_key, episode, '✗ 索引越界', display_name)
                         continue
 
                     el = current_episodes[el_idx]
                     m3u8_list = sniff_m3u8(
                         page,
                         el,
-                        wait_seconds=3.2,
+                        wait_seconds=max(0.5, float(args.wait)),
                         max_retries=3,
                         exclude_urls=seen_m3u8_urls,
                     )
@@ -1450,32 +1495,38 @@ def main(prefill_settings=None, force_ui=False):
 
                         if not direct_source_mode and (not url_m3u8 or url_key in seen_m3u8_keys):
                             # 再嘗試一次，避免抓到上一集的 URL
-                            retry_list = sniff_m3u8(page, el, wait_seconds=4.0, max_retries=2, exclude_urls=seen_m3u8_urls)
+                            retry_list = sniff_m3u8(
+                                page,
+                                el,
+                                wait_seconds=max(1.0, float(args.wait) + 1.0),
+                                max_retries=2,
+                                exclude_urls=seen_m3u8_urls,
+                            )
                             if retry_list:
                                 url_m3u8 = pick_best_m3u8_url(retry_list, exclude_keys=seen_m3u8_keys)
                                 url_key = normalize_m3u8_url(url_m3u8)
 
                         if not url_m3u8 or url_key in seen_m3u8_keys:
                             print()  # 新行
-                            update_status(episode, '✗ URL 重複（已跳過）')
+                            update_status(status_key, episode, '✗ URL 重複（已跳過）', display_name)
                             with results_lock:
-                                episodes_status[episode]['error'] = 'URL 重複，疑似嗅探失敗'
+                                episodes_status[status_key]['error'] = 'URL 重複，疑似嗅探失敗'
                             continue
 
                         seen_m3u8_urls.add(url_m3u8)
                         seen_m3u8_keys.add(url_key)
                         print()  # 新行，分隔掃描進度和狀態輸出
-                        update_status(episode, '掃描完成...排隊中')
+                        update_status(status_key, episode, '掃描完成...排隊中', display_name)
                         # 立即提交到隊列，讓消費者開始處理
-                        task_queue.put((episode, url_m3u8, save_name))
+                        task_queue.put((status_key, episode, url_m3u8, save_name, display_name))
                     else:
                         print()  # 新行
-                        update_status(episode, '✗ 掃描失敗')
+                        update_status(status_key, episode, '✗ 掃描失敗', display_name)
                 except Exception as e:
-                    update_status(episode, '✗ 掃描異常')
+                    update_status(status_key, episode, '✗ 掃描異常', display_name)
                     
             except Exception as e:
-                update_status(episode, '✗ 異常')
+                update_status(status_key, episode, '✗ 異常', display_name)
         
         # 等待所有任務完成
         task_queue.join()
@@ -1508,6 +1559,10 @@ def main(prefill_settings=None, force_ui=False):
         report_lines.append('=' * 70)
 
         need_redownload_eps = []
+        sorted_statuses = sorted(
+            episodes_status.values(),
+            key=lambda item: (item.get('episode_num', 0), item.get('display_name', '')),
+        )
         
         # 詳細報告（按集數排序）
         if episodes_status:
@@ -1521,8 +1576,9 @@ def main(prefill_settings=None, force_ui=False):
             safe_print('-' * 70)
             report_lines.append('-' * 70)
             
-            for ep_num in sorted(episodes_status.keys()):
-                status_info = episodes_status[ep_num]
+            for status_info in sorted_statuses:
+                ep_num = status_info.get('episode_num', 0)
+                display_name = status_info.get('display_name') or f'E{ep_num:03d}'
                 resolution = status_info.get('resolution', '-')
                 if not resolution:
                     error = status_info.get('error', '未知錯誤')
@@ -1539,7 +1595,7 @@ def main(prefill_settings=None, force_ui=False):
                         except:
                             pass
                 
-                line = f'E{ep_num:03d}           {resolution}'
+                line = f'{display_name:<15} {resolution}'
                 safe_print(line)
                 report_lines.append(line)
             
@@ -1575,14 +1631,14 @@ def main(prefill_settings=None, force_ui=False):
             safe_print('\n清理低分辨率視頻...')
             deleted_count = 0
             try:
-                for ep_num in sorted(episodes_status.keys()):
-                    status_info = episodes_status[ep_num]
+                for status_info in sorted_statuses:
+                    ep_num = status_info.get('episode_num', 0)
+                    display_name = status_info.get('display_name') or f'E{ep_num:03d}'
                     width = status_info.get('width', 0)
-                    resolution = status_info.get('resolution', '')
                     save_name = status_info.get('save_name', '')
                     
                     # 調試信息
-                    safe_print(f'  [檢查] E{ep_num:03d}: width={width}, save_name={save_name}', flush=True)
+                    safe_print(f'  [檢查] {display_name}: width={width}, save_name={save_name}', flush=True)
                     
                     # 只刪除成功下載但寬度 < 1920 的視頻
                     if width > 0 and width < 1920 and save_name:
@@ -1606,10 +1662,8 @@ def main(prefill_settings=None, force_ui=False):
         # 清理臨時文件夾
         safe_print('\n清理臨時文件...')
         try:
-            if os.path.exists(tmp_root):
-                import shutil
-                shutil.rmtree(tmp_root)
-                safe_print('✓ 臨時文件夾已刪除')
+            if cleanup_tmp_session(tmp_session_root):
+                safe_print('✓ 本次執行的臨時文件夾已刪除')
         except Exception as e:
             safe_print(f'⚠️  無法刪除臨時文件夾: {e}')
         
@@ -1633,9 +1687,8 @@ def main(prefill_settings=None, force_ui=False):
         
         # 即使出錯也嘗試清理
         try:
-            if 'tmp_root' in locals() and os.path.exists(tmp_root):
-                import shutil
-                shutil.rmtree(tmp_root)
+            if 'tmp_session_root' in locals():
+                cleanup_tmp_session(tmp_session_root)
         except:
             pass
         
@@ -1654,6 +1707,12 @@ def main(prefill_settings=None, force_ui=False):
             'need_redownload_eps': [],
             'settings': run_settings if 'run_settings' in locals() else prefill_settings,
         }
+    finally:
+        try:
+            if 'tmp_session_root' in locals():
+                cleanup_tmp_session(tmp_session_root)
+        except Exception:
+            pass
 
 
 if __name__ == '__main__':

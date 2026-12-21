@@ -1,6 +1,6 @@
 [project]
 name = "m3u8-download"
-version = "0.1.0"
+version = "1.0.4"
 description = "Windows M3U8 downloader powered by Playwright, N_m3u8DL-RE, and FFmpeg"
 readme = "README.md"
 requires-python = ">=3.12"

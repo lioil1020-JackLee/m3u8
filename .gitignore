@@ -3,6 +3,8 @@ __pycache__/
 *.py[oc]
 build/
 dist/
+build-rebuild/
+dist-rebuild/
 wheels/
 *.egg-info
 
