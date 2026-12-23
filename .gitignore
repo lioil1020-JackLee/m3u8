@@ -23,3 +23,8 @@ nm3_tmp/
 # Keep required external binaries in version control
 !exe/
 !exe/*.exe
+exe/.tool-versions.json
+exe/*.new
+exe/*.old
+exe/tool-backups/
+exe/.write-test*

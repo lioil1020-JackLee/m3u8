@@ -24,6 +24,12 @@ import shutil
 from urllib.parse import urljoin, urlparse
 
 from playwright.sync_api import sync_playwright, Request
+from tool_updater import (
+    check_tool_updates,
+    format_results as format_tool_update_results,
+    resolve_tool_path,
+    update_all_tools,
+)
 
 # 禁用 SSL 警告
 import urllib3
@@ -318,6 +324,8 @@ def parse_args():
     p.add_argument('--no-filter-resolution', action='store_false', dest='filter_resolution', help='不過濾低分辨率視頻')
     p.add_argument('--sync-fix', action='store_true', help='啟用 FFmpeg 音訊同步修正（預設啟用）')
     p.add_argument('--no-sync-fix', action='store_false', dest='sync_fix', help='停用 FFmpeg 音訊同步修正（更快但可能不同步）')
+    p.add_argument('--check-tools-update', action='store_true', help='檢查 N_m3u8DL-RE 與 FFmpeg 更新後結束')
+    p.add_argument('--update-tools', action='store_true', help='更新 N_m3u8DL-RE、FFmpeg、ffprobe 後結束')
     p.set_defaults(filter_resolution=True)
     p.set_defaults(sync_fix=True)
     p.set_defaults(ram_tmp=True)
@@ -416,7 +424,7 @@ def show_start_ui(defaults=None) -> tuple:
 
     root = tk.Tk()
     root.title('M3U8 下載器 - 設定')
-    root.geometry('560x290')
+    root.geometry('620x330')
     
     # 設定視窗圖標
     try:
@@ -549,6 +557,23 @@ def show_start_ui(defaults=None) -> tuple:
         result['closed'] = True
         root.destroy()
 
+    def on_update_tools():
+        from tkinter import messagebox
+
+        update_button.config(state='disabled')
+        root.update_idletasks()
+        try:
+            results = update_all_tools(progress=lambda message: safe_print(f'[工具更新] {message}'))
+            message = format_tool_update_results(results)
+            if any(item.status == 'failed' for item in results):
+                messagebox.showwarning('工具更新', message, parent=root)
+            else:
+                messagebox.showinfo('工具更新', message, parent=root)
+        except Exception as exc:
+            messagebox.showerror('工具更新', f'更新失敗：{exc}', parent=root)
+        finally:
+            update_button.config(state='normal')
+
     root.protocol('WM_DELETE_WINDOW', on_cancel)
 
     btn_frm = tk.Frame(root)
@@ -560,6 +585,13 @@ def show_start_ui(defaults=None) -> tuple:
     
     tk.Button(btn_frm, text='Start', command=on_start, width=12).pack(side='left', padx=8)
     tk.Button(btn_frm, text='Cancel', command=on_cancel, width=12).pack(side='left')
+    update_button = tk.Button(
+        btn_frm,
+        text='更新工具',
+        command=on_update_tools,
+        width=12,
+    )
+    update_button.pack(side='left', padx=(8, 0))
 
     # Windows 下有些終端/滑鼠環境會誤觸發 SIGINT，導致 GUI 被 KeyboardInterrupt 中斷
     old_sigint_handler = None
@@ -772,9 +804,8 @@ def check_m3u8_source_health(url: str, max_depth: int = 3) -> tuple[str, str]:
 
 def run_downloader(url: str, out_dir: str, save_name: str, tmp_root: str) -> str:
     """執行下載器，返回 tmp_dir 路徑或 None"""
-    script_dir = os.path.dirname(os.path.abspath(__file__))
-    tool_dir = os.path.join(script_dir, 'exe')
-    downloader = os.path.join(tool_dir, 'N_m3u8DL-RE.exe')
+    downloader = resolve_tool_path('N_m3u8DL-RE.exe')
+    tool_dir = os.path.dirname(downloader)
 
     if not os.path.exists(downloader):
         safe_print(f'  ❌ 下載器不存在')
@@ -811,7 +842,7 @@ def run_downloader(url: str, out_dir: str, save_name: str, tmp_root: str) -> str
 def merge_ts_to_mp4(tmp_dir: str, out_mp4: str, ffmpeg_path: str = None, clean: bool = True, sync_fix: bool = True) -> bool:
     """合併 TS 為 MP4"""
     if not ffmpeg_path:
-        ffmpeg_path = os.path.join(os.path.dirname(os.path.abspath(__file__)), 'exe', 'ffmpeg.exe')
+        ffmpeg_path = resolve_tool_path('ffmpeg.exe')
 
     if not os.path.exists(ffmpeg_path):
         return False
@@ -929,11 +960,9 @@ def check_video_resolution(mp4_path: str, ffprobe_path: str = None, max_retries:
     if not os.path.exists(mp4_path):
         return {'resolution': 'Unknown', 'width': 0, 'height': 0}
     
-    script_dir = os.path.dirname(os.path.abspath(__file__))
-    
     # 優先嘗試 ffprobe（更準確）
     if not ffprobe_path:
-        ffprobe_path = os.path.join(script_dir, 'exe', 'ffprobe.exe')
+        ffprobe_path = resolve_tool_path('ffprobe.exe')
     
     if os.path.exists(ffprobe_path):
         try:
@@ -962,7 +991,7 @@ def check_video_resolution(mp4_path: str, ffprobe_path: str = None, max_retries:
             pass
     
     # 後備方案：用 ffmpeg -i
-    ffmpeg_path = os.path.join(script_dir, 'exe', 'ffmpeg.exe')
+    ffmpeg_path = resolve_tool_path('ffmpeg.exe')
     if not os.path.exists(ffmpeg_path):
         return {'resolution': 'Unknown', 'width': 0, 'height': 0}
     
@@ -1008,6 +1037,24 @@ def main(prefill_settings=None, force_ui=False):
             pass  # 使用默認 locale
     
     args = parse_args()
+    if args.check_tools_update:
+        safe_print('正在檢查 N_m3u8DL-RE 與 FFmpeg 更新...')
+        results = check_tool_updates()
+        safe_print(format_tool_update_results(results))
+        return {
+            'aborted': True,
+            'need_redownload_eps': [],
+            'settings': prefill_settings,
+        }
+    if args.update_tools:
+        safe_print('正在更新 N_m3u8DL-RE、FFmpeg 與 ffprobe...')
+        results = update_all_tools(progress=safe_print)
+        safe_print(format_tool_update_results(results))
+        return {
+            'aborted': True,
+            'need_redownload_eps': [],
+            'settings': prefill_settings,
+        }
     prefill_settings = prefill_settings or {}
     use_ui = force_ui or (not args.no_ui and not args.url)
 
@@ -1083,7 +1130,7 @@ def main(prefill_settings=None, force_ui=False):
     safe_print(f'開始集: {args.start_ep}')
     safe_print(f'同時下載數: {args.max_downloads}')
     safe_print(f'暫存路徑: {tmp_session_root} ({tmp_mode})')
-    ffprobe_path = os.path.join(os.path.dirname(os.path.abspath(__file__)), 'exe', 'ffprobe.exe')
+    ffprobe_path = resolve_tool_path('ffprobe.exe')
     if not os.path.exists(ffprobe_path):
         safe_print('提示: 未找到 ffprobe.exe，解析度檢查將使用 ffmpeg 後備模式。')
     safe_print('=' * 60)

@@ -5,7 +5,7 @@ a = Analysis(
     ['m3u8.py'],
     pathex=[],
     binaries=[],
-    datas=[('lioil.ico', '.'), ('exe', 'exe'), ('browsers', 'browsers')],
+    datas=[('lioil.ico', '.'), ('exe/N_m3u8DL-RE.exe', 'exe'), ('exe/ffmpeg.exe', 'exe'), ('exe/ffprobe.exe', 'exe'), ('browsers', 'browsers')],
     hiddenimports=['playwright'],
     hookspath=[],
     hooksconfig={},

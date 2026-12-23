@@ -1,6 +1,6 @@
-﻿# M3U8 視頻下載器
+# M3U8 視頻下載器
 
-一個以 **Playwright + N_m3u8DL-RE + FFmpeg** 為核心的 M3U8 劇集下載工具。  
+一個以 **Playwright + N_m3u8DL-RE + FFmpeg** 為核心的 M3U8 劇集下載工具，並內建安全的外部工具更新器。
 目前提供 GUI 與 CLI 兩種使用方式，支援集數範圍選取、並行下載、下載後解析度檢查、低畫質過濾清理，以及「未完成集數自動回填重跑」流程。
 
 ## 目錄
@@ -29,6 +29,8 @@
 - 劇集掃描與下載/合併/檢查採流水線並行處理。
 - 支援 `N_m3u8DL-RE` 下載 TS 片段，再用 `FFmpeg` 合併 MP4。
 - 下載後自動檢查解析度（若有 `ffprobe` 則優先使用，否則使用 `ffmpeg -i`）。
+- 可由 GUI 或 CLI 檢查、更新 N_m3u8DL-RE、FFmpeg 與 ffprobe。
+- 更新檔先完成 SHA-256、ZIP 路徑及可執行版本驗證，再備份並以原子替換安裝；失敗時自動回復原有工具。
 - 產生 `重新下載.txt` 報告（失敗或低解析度集數）。
 
 ### 集數控制
@@ -83,6 +85,11 @@
 
 `N_m3u8DL-RE.exe` 與 `ffmpeg.exe` 為必需；缺少 `ffprobe.exe` 時解析度檢查會降級。
 
+原始碼模式預設寫入專案的 `exe/`；打包版優先寫入程式旁的 `exe/`。
+若該位置不可寫，會改用 `%LOCALAPPDATA%\m3u8-downloader\tools`。
+可用環境變數 `M3U8_TOOL_DIR` 指定其他持久化位置。onefile 版會使用
+EXE 同層的外置 `exe/`，不會修改 PyInstaller 的暫存 `_MEIPASS`。
+
 ## 快速開始
 
 ### 1) 安裝依賴
@@ -103,6 +110,15 @@ uv run m3u8.py
 ```bash
 uv run m3u8.py --no-ui --url "https://example.com/series" --out-dir "F:/videos"
 ```
+
+### 4) 檢查與更新下載工具
+
+```bash
+uv run m3u8.py --check-tools-update
+uv run m3u8.py --update-tools
+```
+
+GUI 設定視窗也提供「更新工具」按鈕；按下後會自動查詢、下載、驗證及更新。更新只會在尚未開始下載時執行。FFmpeg 與 ffprobe 必須同版本，缺少任一工具均會觸發更新。打包版內建工具若已是最新版，不需重複下載。
 
 ## GUI 使用說明
 
@@ -155,6 +171,8 @@ uv run m3u8.py \
 | `--no-filter-resolution` | - | 關閉低解析度過濾 |
 | `--sync-fix` | `True` | 啟用 FFmpeg 音訊同步修正 |
 | `--no-sync-fix` | - | 停用同步修正（較快但可能影音不同步） |
+| `--check-tools-update` | - | 只檢查 N_m3u8DL-RE 與 FFmpeg 是否有新版 |
+| `--update-tools` | - | 更新 N_m3u8DL-RE、FFmpeg、ffprobe 後結束 |
 
 ## 集數選擇語法
 
@@ -317,6 +335,7 @@ m3u8/
 │  └─ workflows/
 │     └─ build-release.yml
 ├─ m3u8.py
+├─ tool_updater.py
 ├─ README.md
 ├─ pyproject.toml
 ├─ uv.lock
