@@ -20,6 +20,7 @@ jobs:
 
     env:
       PLAYWRIGHT_BROWSERS_PATH: browsers
+      PYTHONUTF8: '1'
 
     steps:
       - name: Checkout code
