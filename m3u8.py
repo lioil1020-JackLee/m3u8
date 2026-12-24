@@ -380,9 +380,6 @@ def parse_args():
     p.add_argument('--max-downloads', type=int, default=3, help='最多並發下載')
     p.add_argument('--wait', type=float, default=2.0, help='M3U8 嗅探等待秒數')
     p.add_argument('--no-ui', action='store_true', help='不顯示 UI')
-    p.add_argument('--tmp-root', default=None, help='臨時下載資料夾根目錄（省略時自動選擇）')
-    p.add_argument('--ram-tmp', action='store_true', help='優先嘗試使用記憶體暫存（Linux: /dev/shm；或環境變數 M3U8_RAM_TMP）')
-    p.add_argument('--no-ram-tmp', action='store_false', dest='ram_tmp', help='停用記憶體暫存優先')
     p.add_argument('--filter-resolution', action='store_true', help='過濾低分辨率視頻')
     p.add_argument('--no-filter-resolution', action='store_false', dest='filter_resolution', help='不過濾低分辨率視頻')
     p.add_argument('--sync-fix', action='store_true', help='啟用 FFmpeg 音訊同步修正（預設啟用）')
@@ -391,49 +388,14 @@ def parse_args():
     p.add_argument('--update-tools', action='store_true', help='更新 N_m3u8DL-RE、FFmpeg、ffprobe 後結束')
     p.set_defaults(filter_resolution=True)
     p.set_defaults(sync_fix=True)
-    p.set_defaults(ram_tmp=True)
     p.set_defaults(fast=True)
     return p.parse_args()
 
 
-def resolve_tmp_root(out_dir: str, args) -> tuple[str, str]:
-    """解析臨時目錄根路徑，返回 (tmp_root, mode_desc)"""
-    # 1) 使用者指定優先
-    if getattr(args, 'tmp_root', None):
-        return os.path.join(args.tmp_root, 'nm3_tmp'), 'custom'
-
-    # 2) 記憶體暫存優先（若可用）
-    if getattr(args, 'ram_tmp', True):
-        candidates = []
-
-        env_ram_tmp = os.environ.get('M3U8_RAM_TMP', '').strip()
-        if env_ram_tmp:
-            candidates.append((env_ram_tmp, 'ram-env'))
-
-        if os.name != 'nt':
-            candidates.append(('/dev/shm', 'ram-devshm'))
-
-        for base, mode in candidates:
-            try:
-                if not base:
-                    continue
-                if not os.path.isdir(base):
-                    continue
-                test_dir = os.path.join(base, 'nm3_tmp')
-                os.makedirs(test_dir, exist_ok=True)
-                test_file = os.path.join(test_dir, '.write_test')
-                with open(test_file, 'w', encoding='utf-8') as f:
-                    f.write('ok')
-                os.remove(test_file)
-                return test_dir, mode
-            except Exception:
-                continue
-
-    # 3) 使用作業系統暫存目錄，避免把下載暫存綁死在不存在的磁碟代號。
-    # Windows 沒有跨機器通用的 RAM disk；若需要真正 RAM 暫存，請設定
-    # M3U8_RAM_TMP 指向已掛載的 RAM disk。
+def resolve_tmp_root() -> tuple[str, str]:
+    """Return the automatically managed system temp root."""
     automatic_root = os.path.join(tempfile.gettempdir(), 'm3u8-downloader')
-    return os.path.join(automatic_root, 'nm3_tmp'), 'os-temp'
+    return os.path.join(automatic_root, 'nm3_tmp'), 'auto-clean'
 
 
 def create_tmp_session(tmp_root: str) -> str:
@@ -451,6 +413,13 @@ def cleanup_tmp_session(session_root: str) -> bool:
     if not os.path.basename(os.path.normpath(session_root)).startswith('session_'):
         raise ValueError(f'拒絕清除非 session 暫存目錄: {session_root}')
     shutil.rmtree(session_root)
+    temp_root = os.path.dirname(os.path.normpath(session_root))
+    app_root = os.path.dirname(temp_root)
+    for empty_dir in (temp_root, app_root):
+        try:
+            os.rmdir(empty_dir)
+        except OSError:
+            break
     return True
 
 
@@ -472,7 +441,6 @@ def show_start_ui(defaults=None, run_callback=None) -> tuple:
     default_out_dir = defaults.get('out_dir') or 'F:/tmp'
     default_start_ep = str(defaults.get('start_ep') or '.')
     default_filter_resolution = bool(defaults.get('filter_resolution', True))
-    default_tmp_root = defaults.get('tmp_root') or ''
 
     try:
         import tkinter as tk
@@ -484,7 +452,6 @@ def show_start_ui(defaults=None, run_callback=None) -> tuple:
             default_out_dir if default_out_dir else None,
             default_start_ep if default_start_ep else '1',
             default_filter_resolution,
-            default_tmp_root if default_tmp_root else None,
             default_max_downloads,
         )
 
@@ -597,22 +564,6 @@ def show_start_ui(defaults=None, run_callback=None) -> tuple:
     tk.Button(out_frm, text='Browse', command=browse_out).pack(side='left', padx=(4, 0))
     create_context_menu(entry_out)
 
-    # 暫存文件夾（選填；留空時自動選擇作業系統暫存目錄）
-    tk.Label(root, text='Temp folder (optional):').pack(anchor='w', padx=8, pady=(8, 0))
-    tmp_var = tk.StringVar(value=default_tmp_root)
-    tmp_frm = tk.Frame(root)
-    tmp_frm.pack(padx=8, fill='x')
-    entry_tmp = tk.Entry(tmp_frm, textvariable=tmp_var)
-    entry_tmp.pack(side='left', fill='x', expand=True)
-
-    def browse_tmp():
-        d = filedialog.askdirectory(title='Select temp folder')
-        if d:
-            tmp_var.set(d)
-
-    tk.Button(tmp_frm, text='Browse', command=browse_tmp).pack(side='left', padx=(4, 0))
-    create_context_menu(entry_tmp)
-
     # 狀態與工作訊息顯示在視窗下方，讓無主控台打包版仍能回報進度。
     status_var = tk.StringVar(value='就緒')
     tk.Label(root, textvariable=status_var, anchor='w').pack(
@@ -652,7 +603,6 @@ def show_start_ui(defaults=None, run_callback=None) -> tuple:
             'out_dir': out_var.get().strip() or None,
             'start_ep': start_ep_var.get().strip() or '1',
             'filter_resolution': filter_var.get(),
-            'tmp_root': tmp_var.get().strip() or None,
             'max_downloads': selected_downloads,
         }
 
@@ -790,7 +740,6 @@ def show_start_ui(defaults=None, run_callback=None) -> tuple:
         val = normalize_input_url(url_var.get())
         flv_idx_str = flv_var.get().strip()
         out = out_var.get().strip()
-        tmp_root = tmp_var.get().strip()
         start_ep_str = start_ep_var.get().strip()
         filter_resolution = filter_var.get()
         try:
@@ -808,10 +757,9 @@ def show_start_ui(defaults=None, run_callback=None) -> tuple:
             out if out else None,
             start_ep_str if start_ep_str else '1',
             filter_resolution,
-            tmp_root if tmp_root else None,
             max_downloads,
         )
-    return (None, 1, None, '1', True, None, 3)
+    return (None, 1, None, '1', True, 3)
 
 
 def sniff_m3u8(page, episode_el, wait_seconds: float = 1.5, max_retries: int = 2, exclude_urls: set = None) -> List[str]:
@@ -1275,7 +1223,7 @@ def main(prefill_settings=None, force_ui=False, skip_ui=False):
                 'need_redownload_eps': [],
                 'settings': prefill_settings,
             }
-        url, flv_idx, out_dir, start_ep, filter_resolution, tmp_root, max_downloads = ui_result
+        url, flv_idx, out_dir, start_ep, filter_resolution, max_downloads = ui_result
         if not url:
             # GUI 關閉或異常時，回退到終端輸入，避免直接退出
             try:
@@ -1296,8 +1244,6 @@ def main(prefill_settings=None, force_ui=False, skip_ui=False):
             args.flv_idx = flv_idx
             if out_dir:
                 args.out_dir = out_dir
-            if tmp_root:
-                args.tmp_root = tmp_root
             args.start_ep = start_ep
             args.filter_resolution = filter_resolution
             args.max_downloads = max_downloads
@@ -1306,8 +1252,6 @@ def main(prefill_settings=None, force_ui=False, skip_ui=False):
             args.flv_idx = flv_idx
             if out_dir:
                 args.out_dir = out_dir
-            if tmp_root:
-                args.tmp_root = tmp_root
             args.start_ep = start_ep
             args.filter_resolution = filter_resolution
             args.max_downloads = max_downloads
@@ -1318,7 +1262,6 @@ def main(prefill_settings=None, force_ui=False, skip_ui=False):
         args.out_dir = settings.get('out_dir') or args.out_dir
         args.start_ep = settings.get('start_ep') or '1'
         args.filter_resolution = settings.get('filter_resolution', True)
-        args.tmp_root = settings.get('tmp_root')
         args.max_downloads = settings.get('max_downloads', args.max_downloads)
     else:
         args.start_ep = args.start_ep or 1
@@ -1333,14 +1276,13 @@ def main(prefill_settings=None, force_ui=False, skip_ui=False):
 
     out_dir = args.out_dir or os.path.abspath('.')
     os.makedirs(out_dir, exist_ok=True)
-    tmp_root, tmp_mode = resolve_tmp_root(out_dir, args)
+    tmp_root, tmp_mode = resolve_tmp_root()
     tmp_session_root = create_tmp_session(tmp_root)
 
     run_settings = {
         'url': args.url,
         'flv_idx': args.flv_idx,
         'out_dir': out_dir,
-        'tmp_root': getattr(args, 'tmp_root', None),
         'start_ep': str(args.start_ep),
         'filter_resolution': bool(getattr(args, 'filter_resolution', True)),
         'max_downloads': int(getattr(args, 'max_downloads', 3)),

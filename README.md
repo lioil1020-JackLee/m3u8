@@ -57,7 +57,6 @@
   - FLV source
   - Concurrent downloads
   - Output folder
-  - Temp folder
   - filter 選項
 - 只有 `Episodes` 會改為「上一次未完成清單」
 - 若本次全部成功（無未完成清單），程式會直接結束，不再停在 `Enter`。
@@ -129,7 +128,6 @@ GUI 設定視窗也提供「更新工具」按鈕；按下後會自動查詢、�
 - `Episodes`：要下載的集數語法（預設 `.` = 全部）
 - `Concurrent downloads`：同時下載數（預設 `3`，可設定 `1-16`）
 - `Output folder (for MP4)`：MP4 輸出資料夾
-- `Temp folder`：暫存根目錄
 - `過濾低分辨率 (<1920寬)`：是否啟用低解析度過濾（預設啟用）
 
 補充：
@@ -148,7 +146,6 @@ uv run m3u8.py \
   --flv-idx 1 \
   --start-ep "." \
   --out-dir "F:/videos" \
-  --tmp-root "F:/tmp" \
   --max-downloads 3 \
   --no-ui
 ```
@@ -164,9 +161,6 @@ uv run m3u8.py \
 | `--max-downloads` | `3` | 並發工作線程數 |
 | `--wait` | `2.0` | M3U8 嗅探等待秒數 |
 | `--no-ui` | `False` | 不顯示 GUI |
-| `--tmp-root` | `F:/tmp` | 暫存根目錄 |
-| `--ram-tmp` | `True` | 優先使用記憶體暫存（若 `tmp-root` 未指定） |
-| `--no-ram-tmp` | - | 關閉記憶體暫存優先 |
 | `--filter-resolution` | `True` | 啟用低解析度過濾 |
 | `--no-filter-resolution` | - | 關閉低解析度過濾 |
 | `--sync-fix` | `True` | 啟用 FFmpeg 音訊同步修正 |
@@ -261,17 +255,11 @@ uv run m3u8.py --no-ui --url "https://example.com" --start-ep "1-5,8,10-12"
 
 `show_name` 來自頁面標題，非法字元會被替換為 `_`。
 
-### 暫存目錄解析順序
+### 暫存目錄
 
-`resolve_tmp_root()` 的優先序：
+程式固定在作業系統暫存目錄下建立 `m3u8-downloader/nm3_tmp`，每次執行再建立獨立的 `session_<時間>_<PID>` 子目錄。成功、失敗或例外結束時都只清除本次 session，不會刪除其他執行個體的工作資料，也不需要人工清理。
 
-1. 使用者指定 `--tmp-root`（GUI Temp folder 也會回填到這裡）
-2. 若啟用 `ram_tmp`：
-   - 環境變數 `M3U8_RAM_TMP`
-   - Linux `/dev/shm`
-3. 回退到 `out_dir/nm3_tmp`
-
-每次執行會在上述根目錄建立獨立的 `session_<時間>_<PID>` 子目錄。結束時只清除本次 session，不會刪除同一暫存根目錄中的其他檔案或其他執行個體。
+N_m3u8DL-RE 與 FFmpeg 需要可由不同程序共同存取的檔案路徑，因此這是自動管理的系統暫存，不宣稱為純記憶體暫存。
 
 ### 報告檔
 

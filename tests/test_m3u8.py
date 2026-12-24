@@ -59,10 +59,9 @@ class FormattingTests(unittest.TestCase):
 
 
 class TempSessionTests(unittest.TestCase):
-    def test_default_tmp_root_uses_system_temp_without_explicit_path(self):
-        args = SimpleNamespace(tmp_root=None, ram_tmp=False)
-        tmp_root, mode = m3u8.resolve_tmp_root(tempfile.gettempdir(), args)
-        self.assertEqual(mode, 'os-temp')
+    def test_tmp_root_always_uses_managed_system_temp(self):
+        tmp_root, mode = m3u8.resolve_tmp_root()
+        self.assertEqual(mode, 'auto-clean')
         self.assertTrue(tmp_root.startswith(tempfile.gettempdir()))
 
     def test_cleanup_only_removes_current_session(self):
