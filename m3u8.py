@@ -38,6 +38,19 @@ import urllib3
 urllib3.disable_warnings(urllib3.exceptions.InsecureRequestWarning)
 
 
+def hidden_subprocess_kwargs() -> dict:
+    """Return subprocess options that prevent console windows on Windows."""
+    if os.name != 'nt':
+        return {}
+    startupinfo = subprocess.STARTUPINFO()
+    startupinfo.dwFlags |= subprocess.STARTF_USESHOWWINDOW
+    startupinfo.wShowWindow = subprocess.SW_HIDE
+    return {
+        'startupinfo': startupinfo,
+        'creationflags': subprocess.CREATE_NO_WINDOW,
+    }
+
+
 class QueueTextWriter:
     """Send redirected console output to a thread-safe GUI callback."""
 
@@ -177,6 +190,25 @@ def build_episode_identity(show_name: str, season: int, episode: int, suffix: st
         f'{show_name}.S{season:03d}.E{episode:03d}{suffix}',
         f'E{episode:03d}{suffix}',
     )
+
+
+def normalize_show_name(raw_title: str) -> str:
+    """Remove common streaming-site suffixes from a page title."""
+    title = str(raw_title or '').strip()
+    if not title:
+        return 'Unknown'
+
+    # Titles may be either "Show - site" or "Show全集線上看movieffm".
+    title = title.split(' - ', 1)[0].strip()
+    title = re.split(
+        r'(?:全集線上看|線上看|線上觀看|在線觀看|movieffm(?:\.[A-Za-z0-9.-]+)?|mvffm(?:\.[A-Za-z0-9.-]+)?)',
+        title,
+        maxsplit=1,
+        flags=re.IGNORECASE,
+    )[0]
+    title = re.sub(r'[\s\-_|·:：]+$', '', title).strip()
+    title = re.sub(r'[\\/:*?"<>|]', '_', title).strip()
+    return title or 'Unknown'
 
 
 def normalize_m3u8_url(url: str) -> str:
@@ -638,17 +670,11 @@ def show_start_ui(defaults=None, run_callback=None) -> tuple:
                     if value.get('need_redownload_eps'):
                         pending = format_episode_ranges(value['need_redownload_eps'])
                         start_ep_var.set(pending)
+                        status_var.set('有未完成集數，可修改設定後按「開始下載」')
                         append_log(
-                            '需要重新下載的集數：'
-                            + pending
+                            '需要重新下載的集數：' + pending
                         )
-                        from tkinter import messagebox
-                        if messagebox.askyesno(
-                            '重新下載',
-                            f'偵測到未完成集數：{pending}\n要立即重新下載嗎？',
-                            parent=root,
-                        ):
-                            root.after(0, on_start)
+                        append_log('請先修改 FLV source 或其他設定，再按「開始下載」。')
                 elif kind == 'error':
                     worker_running['value'] = False
                     status_var.set('執行失敗')
@@ -984,7 +1010,8 @@ def run_downloader(url: str, out_dir: str, save_name: str, tmp_root: str) -> str
         env['PATH'] = os.pathsep.join(tool_dirs + [env.get('PATH', '')])
         proc = subprocess.run(cmd, check=False, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
                             stdin=subprocess.DEVNULL, cwd=tool_dir, env=env,
-                            encoding='utf-8', errors='replace', timeout=600)
+                            encoding='utf-8', errors='replace', timeout=600,
+                            **hidden_subprocess_kwargs())
         if proc.returncode == 0:
             return tmp_dir
         else:
@@ -1034,7 +1061,8 @@ def merge_ts_to_mp4(tmp_dir: str, out_mp4: str, ffmpeg_path: str = None, clean: 
                 cmd = [ffmpeg_path, '-allowed_extensions', 'ALL', '-i', raw_m3u8, '-c', 'copy',
                        '-bsf:a', 'aac_adtstoasc', '-y', out_mp4]
             proc = subprocess.run(cmd, cwd=tmp_dir, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
-                                stdin=subprocess.DEVNULL, encoding='utf-8', errors='replace', timeout=300)
+                                stdin=subprocess.DEVNULL, encoding='utf-8', errors='replace', timeout=300,
+                                **hidden_subprocess_kwargs())
             ok = proc.returncode == 0
         else:
             # 掃描 .ts 檔建立 concat.txt
@@ -1092,7 +1120,8 @@ def merge_ts_to_mp4(tmp_dir: str, out_mp4: str, ffmpeg_path: str = None, clean: 
                            '-bsf:a', 'aac_adtstoasc', '-y', out_mp4]
 
             proc = subprocess.run(cmd, cwd=tmp_dir, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
-                                stdin=subprocess.DEVNULL, encoding='utf-8', errors='replace', timeout=300)
+                                stdin=subprocess.DEVNULL, encoding='utf-8', errors='replace', timeout=300,
+                                **hidden_subprocess_kwargs())
             ok = proc.returncode == 0
 
         if not ok:
@@ -1140,7 +1169,8 @@ def check_video_resolution(mp4_path: str, ffprobe_path: str = None, max_retries:
                 [ffprobe_path, '-v', 'error', '-select_streams', 'v:0',
                  '-show_entries', 'stream=width,height', '-of', 'csv=p=0', mp4_path],
                 stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-                stdin=subprocess.DEVNULL, encoding='utf-8', errors='replace', timeout=10
+                stdin=subprocess.DEVNULL, encoding='utf-8', errors='replace', timeout=10,
+                **hidden_subprocess_kwargs()
             )
             
             if proc.returncode == 0 and proc.stdout.strip():
@@ -1170,7 +1200,8 @@ def check_video_resolution(mp4_path: str, ffprobe_path: str = None, max_retries:
             proc = subprocess.run(
                 [ffmpeg_path, '-i', mp4_path],
                 stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
-                stdin=subprocess.DEVNULL, encoding='utf-8', errors='replace', timeout=10
+                stdin=subprocess.DEVNULL, encoding='utf-8', errors='replace', timeout=10,
+                **hidden_subprocess_kwargs()
             )
             output = proc.stdout
             
@@ -1468,8 +1499,7 @@ def main(prefill_settings=None, force_ui=False, skip_ui=False):
         # 取得標題
         try:
             raw_title = page.title() or ''
-            show_name = raw_title.split(' - ')[0].strip() if raw_title else 'Unknown'
-            show_name = re.sub(r'[\\/:*?"<>|]', '_', show_name).strip()
+            show_name = normalize_show_name(raw_title)
         except:
             show_name = 'Unknown'
 
@@ -2048,28 +2078,13 @@ if __name__ == '__main__':
             if not need_redownload_eps:
                 break
 
-            should_exit = True
-            while True:
-                choice = input('\n偵測到不合格檔案清單，是否結束程式？[y/n]: ').strip().lower()
-                if not choice:
-                    choice = 'y'
-
-                if choice in ('y', 'yes'):
-                    should_exit = True
-                    break
-
-                if choice in ('n', 'no'):
-                    should_exit = False
-                    prefill_settings = dict(last_settings)
-                    prefill_settings['start_ep'] = format_episode_ranges(need_redownload_eps) or '.'
-                    force_ui = True
-                    safe_print(f'將重新開啟設定畫面（Episodes 已帶入: {prefill_settings["start_ep"]}）')
-                    break
-
-                safe_print('請輸入 y 或 n。')
-
-            if should_exit:
-                break
+            prefill_settings = dict(last_settings)
+            prefill_settings['start_ep'] = format_episode_ranges(need_redownload_eps) or '.'
+            force_ui = True
+            safe_print(
+                f'已回到設定畫面（Episodes 已帶入: {prefill_settings["start_ep"]}），'
+                '可修改 FLV source 後按「開始下載」。'
+            )
     except KeyboardInterrupt:
         safe_print('\n[中止] 用戶停止')
     finally:

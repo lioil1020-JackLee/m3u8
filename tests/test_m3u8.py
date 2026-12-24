@@ -35,6 +35,18 @@ class M3u8UrlTests(unittest.TestCase):
 
 
 class FormattingTests(unittest.TestCase):
+    def test_show_name_removes_movieffm_promotional_suffix(self):
+        self.assertEqual(
+            m3u8.normalize_show_name('斗羅大陸2：絕世唐門全集線上看movieffm'),
+            '斗羅大陸2：絕世唐門',
+        )
+
+    def test_show_name_handles_site_suffix_after_title_separator(self):
+        self.assertEqual(
+            m3u8.normalize_show_name('斗羅大陸2：絕世唐門 - 全集線上看movieffm'),
+            '斗羅大陸2：絕世唐門',
+        )
+
     def test_duplicate_episode_numbers_are_deduplicated_for_retry_input(self):
         self.assertEqual(m3u8.format_episode_ranges([153, 153, 154]), '153-154')
 
@@ -75,6 +87,17 @@ class TempSessionTests(unittest.TestCase):
 
 
 class ToolProcessTests(unittest.TestCase):
+    def test_hidden_subprocess_kwargs_hide_windows_console(self):
+        with mock.patch.object(m3u8.os, 'name', 'nt'):
+            kwargs = m3u8.hidden_subprocess_kwargs()
+        self.assertEqual(kwargs['creationflags'], m3u8.subprocess.CREATE_NO_WINDOW)
+        self.assertTrue(kwargs['startupinfo'].dwFlags & m3u8.subprocess.STARTF_USESHOWWINDOW)
+        self.assertEqual(kwargs['startupinfo'].wShowWindow, m3u8.subprocess.SW_HIDE)
+
+    def test_hidden_subprocess_kwargs_are_empty_off_windows(self):
+        with mock.patch.object(m3u8.os, 'name', 'posix'):
+            self.assertEqual(m3u8.hidden_subprocess_kwargs(), {})
+
     def test_queue_writer_emits_complete_lines_and_flushes_tail(self):
         lines = []
         writer = m3u8.QueueTextWriter(lines.append)
@@ -117,6 +140,19 @@ class ToolProcessTests(unittest.TestCase):
             env_path = run.call_args.kwargs['env']['PATH'].split(os.pathsep)
             self.assertIn(downloader_dir, env_path)
             self.assertIn(ffmpeg_dir, env_path)
+            kwargs = run.call_args.kwargs
+            self.assertEqual(kwargs['creationflags'], m3u8.subprocess.CREATE_NO_WINDOW)
+
+    def test_tool_updater_version_probe_hides_windows_console(self):
+        with tempfile.TemporaryDirectory() as root:
+            executable = m3u8.os.path.join(root, 'tool.exe')
+            open(executable, 'wb').close()
+            completed = SimpleNamespace(returncode=0, stdout='tool 1.2.3\n')
+            with mock.patch.object(tool_updater.os, 'name', 'nt'), \
+                 mock.patch.object(tool_updater.subprocess, 'run', return_value=completed) as run:
+                tool_updater._run_version(tool_updater.Path(executable), ['--version'])
+            kwargs = run.call_args.kwargs
+            self.assertEqual(kwargs['creationflags'], tool_updater.subprocess.CREATE_NO_WINDOW)
 
     def test_update_cli_reports_failed_exit_code(self):
         args = SimpleNamespace(check_tools_update=False, update_tools=True)
