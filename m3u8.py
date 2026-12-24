@@ -21,6 +21,8 @@ import json
 import base64
 import binascii
 import shutil
+import tempfile
+import contextlib
 from urllib.parse import urljoin, urlparse
 
 from playwright.sync_api import sync_playwright, Request
@@ -34,6 +36,35 @@ from tool_updater import (
 # 禁用 SSL 警告
 import urllib3
 urllib3.disable_warnings(urllib3.exceptions.InsecureRequestWarning)
+
+
+class QueueTextWriter:
+    """Send redirected console output to a thread-safe GUI callback."""
+
+    def __init__(self, emit_line):
+        self.emit_line = emit_line
+        self._buffer = ''
+        self._lock = threading.Lock()
+
+    @property
+    def encoding(self):
+        return 'utf-8'
+
+    def write(self, text):
+        if not text:
+            return 0
+        with self._lock:
+            self._buffer += str(text)
+            while '\n' in self._buffer:
+                line, self._buffer = self._buffer.split('\n', 1)
+                self.emit_line(line.rstrip('\r'))
+        return len(text)
+
+    def flush(self):
+        with self._lock:
+            if self._buffer:
+                self.emit_line(self._buffer.rstrip('\r'))
+                self._buffer = ''
 
 
 def safe_print(*args, **kwargs):
@@ -317,7 +348,7 @@ def parse_args():
     p.add_argument('--max-downloads', type=int, default=3, help='最多並發下載')
     p.add_argument('--wait', type=float, default=2.0, help='M3U8 嗅探等待秒數')
     p.add_argument('--no-ui', action='store_true', help='不顯示 UI')
-    p.add_argument('--tmp-root', default='F:/tmp', help='臨時下載資料夾根目錄（可指定 RAM Disk 路徑）')
+    p.add_argument('--tmp-root', default=None, help='臨時下載資料夾根目錄（省略時自動選擇）')
     p.add_argument('--ram-tmp', action='store_true', help='優先嘗試使用記憶體暫存（Linux: /dev/shm；或環境變數 M3U8_RAM_TMP）')
     p.add_argument('--no-ram-tmp', action='store_false', dest='ram_tmp', help='停用記憶體暫存優先')
     p.add_argument('--filter-resolution', action='store_true', help='過濾低分辨率視頻')
@@ -366,8 +397,11 @@ def resolve_tmp_root(out_dir: str, args) -> tuple[str, str]:
             except Exception:
                 continue
 
-    # 3) 預設寫入輸出目錄
-    return os.path.join(out_dir, 'nm3_tmp'), 'disk-default'
+    # 3) 使用作業系統暫存目錄，避免把下載暫存綁死在不存在的磁碟代號。
+    # Windows 沒有跨機器通用的 RAM disk；若需要真正 RAM 暫存，請設定
+    # M3U8_RAM_TMP 指向已掛載的 RAM disk。
+    automatic_root = os.path.join(tempfile.gettempdir(), 'm3u8-downloader')
+    return os.path.join(automatic_root, 'nm3_tmp'), 'os-temp'
 
 
 def create_tmp_session(tmp_root: str) -> str:
@@ -388,7 +422,7 @@ def cleanup_tmp_session(session_root: str) -> bool:
     return True
 
 
-def show_start_ui(defaults=None) -> tuple:
+def show_start_ui(defaults=None, run_callback=None) -> tuple:
     """顯示 UI 讓用戶輸入參數"""
     defaults = defaults or {}
     default_url = normalize_input_url(defaults.get('url', '') or '')
@@ -406,7 +440,7 @@ def show_start_ui(defaults=None) -> tuple:
     default_out_dir = defaults.get('out_dir') or 'F:/tmp'
     default_start_ep = str(defaults.get('start_ep') or '.')
     default_filter_resolution = bool(defaults.get('filter_resolution', True))
-    default_tmp_root = defaults.get('tmp_root') or 'F:/tmp'
+    default_tmp_root = defaults.get('tmp_root') or ''
 
     try:
         import tkinter as tk
@@ -424,7 +458,8 @@ def show_start_ui(defaults=None) -> tuple:
 
     root = tk.Tk()
     root.title('M3U8 下載器 - 設定')
-    root.geometry('620x330')
+    root.geometry('760x620')
+    root.minsize(680, 520)
     
     # 設定視窗圖標
     try:
@@ -530,8 +565,8 @@ def show_start_ui(defaults=None) -> tuple:
     tk.Button(out_frm, text='Browse', command=browse_out).pack(side='left', padx=(4, 0))
     create_context_menu(entry_out)
 
-    # 暫存文件夾（放在 Output 下方）
-    tk.Label(root, text='Temp folder:').pack(anchor='w', padx=8, pady=(8, 0))
+    # 暫存文件夾（選填；留空時自動選擇作業系統暫存目錄）
+    tk.Label(root, text='Temp folder (optional):').pack(anchor='w', padx=8, pady=(8, 0))
     tmp_var = tk.StringVar(value=default_tmp_root)
     tmp_frm = tk.Frame(root)
     tmp_frm.pack(padx=8, fill='x')
@@ -546,14 +581,122 @@ def show_start_ui(defaults=None) -> tuple:
     tk.Button(tmp_frm, text='Browse', command=browse_tmp).pack(side='left', padx=(4, 0))
     create_context_menu(entry_tmp)
 
-    # 按鈕
-    result = {'ok': False, 'closed': False}
+    # 狀態與工作訊息顯示在視窗下方，讓無主控台打包版仍能回報進度。
+    status_var = tk.StringVar(value='就緒')
+    tk.Label(root, textvariable=status_var, anchor='w').pack(
+        anchor='w', padx=10, pady=(8, 2), fill='x'
+    )
+    log_frame = tk.Frame(root)
+    log_frame.pack(padx=8, pady=(2, 8), fill='both', expand=True)
+    log_text = tk.Text(log_frame, height=14, wrap='word', state='disabled')
+    log_scroll = tk.Scrollbar(log_frame, orient='vertical', command=log_text.yview)
+    log_text.configure(yscrollcommand=log_scroll.set)
+    log_text.pack(side='left', fill='both', expand=True)
+    log_scroll.pack(side='right', fill='y')
+
+    def append_log(message):
+        log_text.config(state='normal')
+        log_text.insert('end', str(message) + '\n')
+        log_text.see('end')
+        log_text.config(state='disabled')
+
+    result = {'ok': False, 'closed': False, 'started': False}
+    events = queue.Queue()
+    worker_running = {'value': False}
+
+    def collect_settings():
+        val = normalize_input_url(url_var.get())
+        try:
+            selected_flv = max(1, int(flv_var.get().strip()))
+        except ValueError:
+            selected_flv = 1
+        try:
+            selected_downloads = min(16, max(1, int(max_downloads_var.get().strip())))
+        except ValueError:
+            selected_downloads = 3
+        return {
+            'url': val,
+            'flv_idx': selected_flv,
+            'out_dir': out_var.get().strip() or None,
+            'start_ep': start_ep_var.get().strip() or '1',
+            'filter_resolution': filter_var.get(),
+            'tmp_root': tmp_var.get().strip() or None,
+            'max_downloads': selected_downloads,
+        }
+
+    def poll_events():
+        try:
+            while True:
+                kind, value = events.get_nowait()
+                if kind == 'line':
+                    append_log(value)
+                elif kind == 'done':
+                    worker_running['value'] = False
+                    status_var.set('下載流程結束')
+                    start_button.config(state='normal')
+                    close_button.config(state='normal')
+                    if value.get('need_redownload_eps'):
+                        pending = format_episode_ranges(value['need_redownload_eps'])
+                        start_ep_var.set(pending)
+                        append_log(
+                            '需要重新下載的集數：'
+                            + pending
+                        )
+                        from tkinter import messagebox
+                        if messagebox.askyesno(
+                            '重新下載',
+                            f'偵測到未完成集數：{pending}\n要立即重新下載嗎？',
+                            parent=root,
+                        ):
+                            root.after(0, on_start)
+                elif kind == 'error':
+                    worker_running['value'] = False
+                    status_var.set('執行失敗')
+                    append_log(f'錯誤：{value}')
+                    start_button.config(state='normal')
+                    close_button.config(state='normal')
+        except queue.Empty:
+            pass
+        if root.winfo_exists():
+            root.after(100, poll_events)
+
+    def run_in_background(settings):
+        def emit_line(line):
+            events.put(('line', line))
+
+        def worker():
+            try:
+                value = run_callback(settings, emit_line)
+                events.put(('done', value or {}))
+            except Exception as exc:
+                events.put(('error', str(exc)))
+
+        threading.Thread(target=worker, daemon=True).start()
 
     def on_start():
+        if run_callback:
+            if worker_running['value']:
+                return
+            settings = collect_settings()
+            if not settings['url']:
+                from tkinter import messagebox
+                messagebox.showerror('M3U8 下載器', '請輸入目標頁面 URL。', parent=root)
+                return
+            worker_running['value'] = True
+            result['started'] = True
+            status_var.set('正在執行')
+            start_button.config(state='disabled')
+            close_button.config(state='disabled')
+            append_log('=' * 60)
+            run_in_background(settings)
+            return
         result['ok'] = True
         root.destroy()
 
     def on_cancel():
+        if worker_running['value']:
+            status_var.set('工作仍在執行，請等待完成後關閉視窗')
+            return
         result['closed'] = True
         root.destroy()
 
@@ -563,7 +706,7 @@ def show_start_ui(defaults=None) -> tuple:
         update_button.config(state='disabled')
         root.update_idletasks()
         try:
-            results = update_all_tools(progress=lambda message: safe_print(f'[工具更新] {message}'))
+            results = update_all_tools(progress=lambda message: append_log(f'[工具更新] {message}'))
             message = format_tool_update_results(results)
             if any(item.status == 'failed' for item in results):
                 messagebox.showwarning('工具更新', message, parent=root)
@@ -583,8 +726,10 @@ def show_start_ui(defaults=None) -> tuple:
     filter_var = tk.BooleanVar(value=default_filter_resolution)
     tk.Checkbutton(btn_frm, text='過濾低分辨率 (<1920寬)', variable=filter_var).pack(side='left', padx=(0, 8))
     
-    tk.Button(btn_frm, text='Start', command=on_start, width=12).pack(side='left', padx=8)
-    tk.Button(btn_frm, text='Cancel', command=on_cancel, width=12).pack(side='left')
+    start_button = tk.Button(btn_frm, text='開始下載', command=on_start, width=12)
+    start_button.pack(side='left', padx=8)
+    close_button = tk.Button(btn_frm, text='關閉', command=on_cancel, width=12)
+    close_button.pack(side='left')
     update_button = tk.Button(
         btn_frm,
         text='更新工具',
@@ -603,6 +748,8 @@ def show_start_ui(defaults=None) -> tuple:
         old_sigint_handler = None
 
     try:
+        if run_callback:
+            root.after(100, poll_events)
         root.mainloop()
     finally:
         try:
@@ -611,6 +758,8 @@ def show_start_ui(defaults=None) -> tuple:
         except Exception:
             pass
 
+    if result.get('started'):
+        return result
     if result.get('ok'):
         val = normalize_input_url(url_var.get())
         flv_idx_str = flv_var.get().strip()
@@ -823,7 +972,16 @@ def run_downloader(url: str, out_dir: str, save_name: str, tmp_root: str) -> str
         # 新版 N_m3u8DL-RE 會從目前目錄/PATH 尋找 ffmpeg。
         # 將隨程式附帶的工具目錄放入 PATH，並以該目錄啟動，兼容舊版與新版。
         env = os.environ.copy()
-        env['PATH'] = tool_dir + os.pathsep + env.get('PATH', '')
+        # N_m3u8DL-RE 會自行尋找 FFmpeg；下載器、FFmpeg、ffprobe
+        # 可能分別位於持久化工具目錄與打包內建目錄，因此全部加入 PATH。
+        tool_dirs = [tool_dir]
+        for filename in ('ffmpeg.exe', 'ffprobe.exe'):
+            resolved = resolve_tool_path(filename)
+            if os.path.isfile(resolved):
+                resolved_dir = os.path.dirname(resolved)
+                if resolved_dir not in tool_dirs:
+                    tool_dirs.append(resolved_dir)
+        env['PATH'] = os.pathsep.join(tool_dirs + [env.get('PATH', '')])
         proc = subprocess.run(cmd, check=False, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
                             stdin=subprocess.DEVNULL, cwd=tool_dir, env=env,
                             encoding='utf-8', errors='replace', timeout=600)
@@ -937,6 +1095,11 @@ def merge_ts_to_mp4(tmp_dir: str, out_mp4: str, ffmpeg_path: str = None, clean: 
                                 stdin=subprocess.DEVNULL, encoding='utf-8', errors='replace', timeout=300)
             ok = proc.returncode == 0
 
+        if not ok:
+            output = (proc.stdout or '').strip()
+            detail = output[-2000:] if output else f'回傳碼 {proc.returncode}'
+            safe_print(f'  FFmpeg 合併失敗：{detail}')
+
         if ok and clean:
             try:
                 import shutil
@@ -944,7 +1107,14 @@ def merge_ts_to_mp4(tmp_dir: str, out_mp4: str, ffmpeg_path: str = None, clean: 
             except:
                 pass
         return ok
-    except Exception:
+    except subprocess.TimeoutExpired:
+        safe_print('  FFmpeg 合併逾時（超過 300 秒）')
+        return False
+    except OSError as exc:
+        safe_print(f'  FFmpeg 無法啟動：{exc}')
+        return False
+    except Exception as exc:
+        safe_print(f'  FFmpeg 合併發生未預期錯誤：{exc}')
         return False
 
 
@@ -1025,7 +1195,7 @@ def check_video_resolution(mp4_path: str, ffprobe_path: str = None, max_retries:
     return {'resolution': 'Unknown', 'width': 0, 'height': 0}
 
 
-def main(prefill_settings=None, force_ui=False):
+def main(prefill_settings=None, force_ui=False, skip_ui=False):
     # 設置繁體中文 locale
     try:
         locale.setlocale(locale.LC_ALL, 'zh_TW.UTF-8')
@@ -1043,6 +1213,7 @@ def main(prefill_settings=None, force_ui=False):
         safe_print(format_tool_update_results(results))
         return {
             'aborted': True,
+            'exit_code': 1 if any(item.status == 'failed' for item in results) else 0,
             'need_redownload_eps': [],
             'settings': prefill_settings,
         }
@@ -1052,17 +1223,28 @@ def main(prefill_settings=None, force_ui=False):
         safe_print(format_tool_update_results(results))
         return {
             'aborted': True,
+            'exit_code': 1 if any(item.status == 'failed' for item in results) else 0,
             'need_redownload_eps': [],
             'settings': prefill_settings,
         }
     prefill_settings = prefill_settings or {}
-    use_ui = force_ui or (not args.no_ui and not args.url)
+    use_ui = not skip_ui and (force_ui or (not args.no_ui and not args.url))
 
     # 取得參數
     if use_ui:
-        url, flv_idx, out_dir, start_ep, filter_resolution, tmp_root, max_downloads = show_start_ui(
-            prefill_settings
-        )
+        def run_gui_job(settings, emit_line):
+            writer = QueueTextWriter(emit_line)
+            with contextlib.redirect_stdout(writer), contextlib.redirect_stderr(writer):
+                return main(prefill_settings=settings, skip_ui=True)
+
+        ui_result = show_start_ui(prefill_settings, run_callback=run_gui_job)
+        if isinstance(ui_result, dict) and ui_result.get('started'):
+            return {
+                'aborted': True,
+                'need_redownload_eps': [],
+                'settings': prefill_settings,
+            }
+        url, flv_idx, out_dir, start_ep, filter_resolution, tmp_root, max_downloads = ui_result
         if not url:
             # GUI 關閉或異常時，回退到終端輸入，避免直接退出
             try:
@@ -1098,6 +1280,15 @@ def main(prefill_settings=None, force_ui=False):
             args.start_ep = start_ep
             args.filter_resolution = filter_resolution
             args.max_downloads = max_downloads
+    elif skip_ui:
+        settings = prefill_settings or {}
+        args.url = settings.get('url')
+        args.flv_idx = settings.get('flv_idx', args.flv_idx)
+        args.out_dir = settings.get('out_dir') or args.out_dir
+        args.start_ep = settings.get('start_ep') or '1'
+        args.filter_resolution = settings.get('filter_resolution', True)
+        args.tmp_root = settings.get('tmp_root')
+        args.max_downloads = settings.get('max_downloads', args.max_downloads)
     else:
         args.start_ep = args.start_ep or 1
         # 確保 filter_resolution 有預設值
@@ -1762,7 +1953,23 @@ def main(prefill_settings=None, force_ui=False):
             pass
 
 
+def attach_parent_console():
+    """Attach CLI invocations to their existing terminal without allocating one."""
+    if os.name != 'nt' or sys.stdout is not None:
+        return
+    try:
+        import ctypes
+        if ctypes.windll.kernel32.AttachConsole(0xFFFFFFFF):
+            sys.stdin = open('CONIN$', 'r', encoding='utf-8', errors='replace')
+            sys.stdout = open('CONOUT$', 'w', encoding='utf-8', errors='replace')
+            sys.stderr = sys.stdout
+    except OSError:
+        pass
+
+
 if __name__ == '__main__':
+    if len(sys.argv) > 1:
+        attach_parent_console()
     cleaned_up = [False]
 
     def cleanup_runtime(verbose: bool = False):
@@ -1830,6 +2037,8 @@ if __name__ == '__main__':
                 break
 
             if run_result.get('aborted'):
+                if 'exit_code' in run_result:
+                    raise SystemExit(int(run_result['exit_code']))
                 break
 
             need_redownload_eps = run_result.get('need_redownload_eps') or []

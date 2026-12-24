@@ -1,8 +1,11 @@
 import os
 import tempfile
 import unittest
+from types import SimpleNamespace
+from unittest import mock
 
 import m3u8
+import tool_updater
 
 
 class EpisodeSelectionTests(unittest.TestCase):
@@ -44,6 +47,12 @@ class FormattingTests(unittest.TestCase):
 
 
 class TempSessionTests(unittest.TestCase):
+    def test_default_tmp_root_uses_system_temp_without_explicit_path(self):
+        args = SimpleNamespace(tmp_root=None, ram_tmp=False)
+        tmp_root, mode = m3u8.resolve_tmp_root(tempfile.gettempdir(), args)
+        self.assertEqual(mode, 'os-temp')
+        self.assertTrue(tmp_root.startswith(tempfile.gettempdir()))
+
     def test_cleanup_only_removes_current_session(self):
         with tempfile.TemporaryDirectory() as root:
             sibling = os.path.join(root, 'keep.txt')
@@ -63,6 +72,84 @@ class TempSessionTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as root:
             with self.assertRaises(ValueError):
                 m3u8.cleanup_tmp_session(root)
+
+
+class ToolProcessTests(unittest.TestCase):
+    def test_queue_writer_emits_complete_lines_and_flushes_tail(self):
+        lines = []
+        writer = m3u8.QueueTextWriter(lines.append)
+        writer.write('第一行\n第二')
+        writer.write('行')
+        writer.flush()
+        self.assertEqual(lines, ['第一行', '第二行'])
+
+    def test_run_downloader_adds_all_tool_directories_to_path(self):
+        with tempfile.TemporaryDirectory() as root:
+            root_path = os.path.abspath(root)
+            downloader_dir = os.path.join(root_path, 'downloader')
+            ffmpeg_dir = os.path.join(root_path, 'bundled')
+            os.makedirs(downloader_dir)
+            os.makedirs(ffmpeg_dir)
+            downloader = os.path.join(downloader_dir, 'N_m3u8DL-RE.exe')
+            ffmpeg = os.path.join(ffmpeg_dir, 'ffmpeg.exe')
+            ffprobe = os.path.join(ffmpeg_dir, 'ffprobe.exe')
+            for path in (downloader, ffmpeg, ffprobe):
+                open(path, 'wb').close()
+
+            completed = SimpleNamespace(returncode=0, stdout='')
+            with mock.patch.object(
+                m3u8,
+                'resolve_tool_path',
+                side_effect=lambda name: {
+                    'N_m3u8DL-RE.exe': downloader,
+                    'ffmpeg.exe': ffmpeg,
+                    'ffprobe.exe': ffprobe,
+                }[name],
+            ), mock.patch.object(m3u8.subprocess, 'run', return_value=completed) as run:
+                tmp_dir = m3u8.run_downloader(
+                    'https://example.invalid/video.m3u8',
+                    os.path.join(root_path, 'out'),
+                    'Show.S001.E001',
+                    os.path.join(root_path, 'tmp'),
+                )
+
+            self.assertTrue(os.path.isdir(tmp_dir))
+            env_path = run.call_args.kwargs['env']['PATH'].split(os.pathsep)
+            self.assertIn(downloader_dir, env_path)
+            self.assertIn(ffmpeg_dir, env_path)
+
+    def test_update_cli_reports_failed_exit_code(self):
+        args = SimpleNamespace(check_tools_update=False, update_tools=True)
+        failed = tool_updater.ToolUpdateResult('FFmpeg/ffprobe', 'failed', message='network error')
+        with mock.patch.object(m3u8, 'parse_args', return_value=args), \
+             mock.patch.object(m3u8, 'update_all_tools', return_value=[failed]), \
+             mock.patch.object(m3u8, 'safe_print'):
+            result = m3u8.main()
+        self.assertTrue(result['aborted'])
+        self.assertEqual(result['exit_code'], 1)
+
+    def test_merge_failure_reports_ffmpeg_output(self):
+        with tempfile.TemporaryDirectory() as root:
+            raw_playlist = os.path.join(root, 'raw.m3u8')
+            ffmpeg = os.path.join(root, 'ffmpeg.exe')
+            with open(raw_playlist, 'w', encoding='utf-8') as handle:
+                handle.write('#EXTM3U\n')
+            with open(ffmpeg, 'wb'):
+                pass
+            failed = SimpleNamespace(returncode=1, stdout='invalid input playlist')
+            with mock.patch.object(m3u8.subprocess, 'run', return_value=failed), \
+                 mock.patch.object(m3u8, 'safe_print') as safe_print:
+                self.assertFalse(
+                    m3u8.merge_ts_to_mp4(
+                        root,
+                        os.path.join(root, 'out.mp4'),
+                        ffmpeg_path=ffmpeg,
+                        clean=False,
+                    )
+                )
+            self.assertTrue(
+                any('invalid input playlist' in str(call.args[0]) for call in safe_print.call_args_list)
+            )
 
 
 if __name__ == '__main__':

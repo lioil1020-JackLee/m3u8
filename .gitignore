@@ -20,9 +20,9 @@ browsers/
 # Temporary files
 nm3_tmp/
 
-# Keep required external binaries in version control
+# External binaries are downloaded and verified before build/release
 !exe/
-!exe/*.exe
+exe/*.exe
 exe/.tool-versions.json
 exe/*.new
 exe/*.old
